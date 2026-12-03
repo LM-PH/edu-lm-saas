@@ -5523,6 +5523,47 @@ window.eliminarMiReporteMaestro = async (reporteId) => {
         const userId = u?.data?.user?.id;
         if (!userId) return alert("Sesión no válida. Recarga la página e intenta de nuevo.");
 
+        // 1. Intentar eliminación atómica vía RPC SECURITY DEFINER (evita bloqueos RLS en cascada)
+        try {
+            const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('eliminar_reporte_docente', {
+                p_reporte_id: reporteId
+            });
+            if (!rpcErr && rpcData) {
+                if (rpcData.success) {
+                    const citCount = Number(rpcData.deleted_citatorios || 0);
+                    if (window.registrarMovimientoAuditoria) {
+                        window.registrarMovimientoAuditoria({
+                            accion: 'Eliminación de Reporte Docente',
+                            modulo: 'reportes_conducta',
+                            detalle: `Reporte ${reporteId} eliminado${citCount > 0 ? ` junto con ${citCount} citatorio(s)` : ''}`,
+                            plantelId: state.plantelId
+                        });
+                    }
+                    if (window.showToast) {
+                        window.showToast(
+                            citCount > 0
+                                ? "Reporte y citatorio eliminado correctamente"
+                                : "Reporte eliminado correctamente",
+                            "success"
+                        );
+                    }
+                    const term = document.getElementById('busquedaMisReportesInput')?.value || '';
+                    if (window.buscarMisReportes) await window.buscarMisReportes(term);
+                    if (window.loadHistorialReportesApoyo) window.loadHistorialReportesApoyo();
+                    if (window.loadFocosRojos) window.loadFocosRojos();
+                    return;
+                }
+                throw new Error(rpcData.error || "No se pudo eliminar el reporte.");
+            }
+            if (rpcErr) {
+                console.warn("RPC eliminar_reporte_docente no disponible o falló, usando fallback directo:", rpcErr.message || rpcErr);
+            }
+        } catch (rpcException) {
+            if (rpcException?.message && !String(rpcException.message).toLowerCase().includes('eliminar_reporte_docente')) {
+                throw rpcException;
+            }
+        }
+
         const { data: rep, error: repErr } = await supabaseClient
             .from('reportes_conducta')
             .select('*')
@@ -5587,6 +5628,25 @@ window.eliminarMiReporteMaestro = async (reporteId) => {
             const winStart = new Date(repTimeMs - 15000).toISOString();
             const winEnd = new Date(repTimeMs + 30000).toISOString();
 
+            const { data: comsNear } = await supabaseClient
+                .from('comunicados')
+                .select('id, titulo, mensaje, fecha_envio')
+                .eq('audiencia', aud)
+                .eq('autor_id', userId)
+                .gte('fecha_envio', winStart)
+                .lte('fecha_envio', winEnd);
+
+            (comsNear || []).forEach(c => {
+                const tit = String(c.titulo || '');
+                if (tit.includes('Aviso de Incidencia') || tit.includes('CITATORIO')) {
+                    comIdsSet.add(c.id);
+                    const matches = String(c.mensaje || '').matchAll(/\[REF_CITATORIO:\s*([a-f0-9-]+)\]/gi);
+                    for (const m of matches) {
+                        if (m[1]) citIdsSet.add(m[1]);
+                    }
+                }
+            });
+
             const { data: citsNear } = await supabaseClient
                 .from('citatorios')
                 .select('id, tipo, motivo, creado_en')
@@ -5642,7 +5702,7 @@ window.eliminarMiReporteMaestro = async (reporteId) => {
 
         const deletedReps = await safeDeleteIds('reportes_conducta', 'id', [...reportIdsSet]);
         if (deletedReps === 0) {
-            throw new Error("No se pudo eliminar el registro en la base de datos (verifica permisos).");
+            throw new Error("No se pudo eliminar el registro en la base de datos (ejecuta el script migration_eliminar_reporte_docente.sql en Supabase para habilitar permisos DELETE).");
         }
 
         if (window.registrarMovimientoAuditoria) {
@@ -16741,6 +16801,7 @@ window.loadTimelineAlumno = async (mostrarHistorial = false, selectedDateStr = n
            const esEncuadre = c.titulo && c.titulo.toLowerCase().includes('encuadre');
            const btnAdjunto = window.renderAdjuntosComunicado ? window.renderAdjuntosComunicado(c.archivo_url, 'btn btn-outline') : '';
            const esFirmaBoletaAviso = c.tipo === 'aviso_firma_boleta';
+           const esAvisoCredencial = (c.titulo || '').toLowerCase().includes('presentar credencial');
            const requiereFirma = esEncuadre || esFirmaBoletaAviso;
            
            let firmado = yaVistosIds.has(c.id);
@@ -16755,8 +16816,8 @@ window.loadTimelineAlumno = async (mostrarHistorial = false, selectedDateStr = n
            }
            const esVisto = yaVistosIds.has(c.id) || firmado;
 
-           const tipoColor = esFirmaBoletaAviso ? '#d97706' : (esEncuadre ? 'var(--warning)' : (c.audiencia === 'General' ? 'var(--success)' : 'var(--danger)'));
-           const icon = esFirmaBoletaAviso ? 'fa-file-invoice' : (esEncuadre ? 'fa-file-signature' : 'fa-bullhorn');
+           const tipoColor = esFirmaBoletaAviso ? '#d97706' : (esAvisoCredencial ? '#d97706' : (esEncuadre ? 'var(--warning)' : (c.audiencia === 'General' ? 'var(--success)' : 'var(--danger)')));
+           const icon = esFirmaBoletaAviso ? 'fa-file-invoice' : (esAvisoCredencial ? 'fa-id-card' : (esEncuadre ? 'fa-file-signature' : 'fa-bullhorn'));
 
            let btnAccion = '';
            if(requiereFirma) {
@@ -25433,25 +25494,26 @@ window.registroManualEntrada = () => {
     if (resDiv) resDiv.style.display = 'none';
 };
 
-window.registrarAsistenciaPrefectura = async (uid) => {
+window.registrarAsistenciaPrefectura = async (uid, opts = {}) => {
     // Evitar escaneos duplicados inmediatos en modo metralleta
-    if(window._lastScan === uid && (Date.now() - (window._lastScanTime || 0)) < 2000) return;
+    if(!opts?.esManual && window._lastScan === uid && (Date.now() - (window._lastScanTime || 0)) < 2000) return;
     window._lastScan = uid;
     window._lastScanTime = Date.now();
 
     try {
         // Enviar al sistema de asistencia oficial
-        await window.registrarAsistenciaEntrada(uid);
+        await window.registrarAsistenciaEntrada(uid, opts);
 
         // Si es modo individual, detener cámara
-        if(window.prefScanMode === 'single') {
+        if(!opts?.esManual && window.prefScanMode === 'single') {
             window.stopPrefScanner();
         }
     } catch(e) { console.error(e); }
 };
 
-window.registrarAsistenciaEntrada = async (qrText) => {
+window.registrarAsistenciaEntrada = async (qrText, opts = {}) => {
     try {
+        const esManual = Boolean(opts?.esManual);
         const cleanQR = (qrText || '').trim();
         if(!cleanQR) return;
         const estadoPortal = window._estadoPaseLista === 'retardo' ? 'Retardo' : 'Asistencia';
@@ -25546,10 +25608,17 @@ window.registrarAsistenciaEntrada = async (qrText) => {
 
         // --- ENVIAR NOTIFICACIÓN DE ENTRADA ---
         const horaFormato = new Date().toLocaleTimeString('en-GB');
+        const tituloEntrada = esManual
+            ? "⚠️ Registro de Entrada Manual — Presentar Credencial"
+            : "Registro de Entrada del Plantel";
+        const mensajeEntrada = esManual
+            ? `Estimado padre de familia/tutor:\nTu hijo(a) ${alu.nombre} ha registrado su entrada al plantel de forma MANUAL (sin credencial) el día de hoy a las ${horaFormato}.\n\n🪪 AVISO IMPORTANTE: Recuerda que tu hijo(a) debe presentar su credencial escolar al ingresar y salir del plantel para hacer más rápido el acceso a la escuela y su salida.`
+            : `Estimado padre de familia/tutor: \nTu hijo(a) ${alu.nombre} ha registrado su entrada al plantel el día de hoy a las ${horaFormato}.`;
+
         const { error: comErr } = await window.insertarComunicadoSeguro([{
             autor_id: uRes.data.user?.id,
-            titulo: "Registro de Entrada del Plantel",
-            mensaje: `Estimado padre de familia/tutor: \nTu hijo(a) ${alu.nombre} ha registrado su entrada al plantel el día de hoy a las ${horaFormato}.`,
+            titulo: tituloEntrada,
+            mensaje: mensajeEntrada,
             audiencia: `Alumno_${alu.id}`,
             plantel_id: state.plantelId
         }]);
@@ -25569,7 +25638,10 @@ window.registrarAsistenciaEntrada = async (qrText) => {
             .neq('estado', 'atendido');
 
         if(window.triggerScanSuccess) {
-            window.triggerScanSuccess(alu.nombre, estadoPortal, pend || 0, citatoriosPend || 0);
+            window.triggerScanSuccess(alu.nombre, estadoPortal, pend || 0, citatoriosPend || 0, esManual);
+        }
+        if (esManual && window.showToast) {
+            window.showToast("Entrada manual registrada. Se envió aviso de credencial al tutor.", "info");
         }
 
         const audio = new Audio('https://assets.mixkit.co/active_storage/sfx/766/766-preview.mp3');
@@ -25736,19 +25808,20 @@ window.buscarAlumnoManual = async (val, mode) => {
 window.seleccionarAlumnoManual = (idOrMatricula, mode) => {
     if (mode === 'entrada') {
         document.getElementById('modalRegistroManualEntrada').style.display = 'none';
-        window.registrarAsistenciaPrefectura(idOrMatricula);
+        window.registrarAsistenciaPrefectura(idOrMatricula, { esManual: true });
     } else {
         document.getElementById('modalRegistroManualSalida').style.display = 'none';
         if (window.tsScanMode === 'anticipada') {
-            window.prepararSalidaAnticipada(idOrMatricula);
+            window.prepararSalidaAnticipada(idOrMatricula, { esManual: true });
         } else {
-            window.registrarAsistenciaTS(idOrMatricula);
+            window.registrarAsistenciaTS(idOrMatricula, { esManual: true });
         }
     }
 };
 
-window.registrarAsistenciaTS = async (qrText) => {
+window.registrarAsistenciaTS = async (qrText, opts = {}) => {
     try {
+        const esManual = Boolean(opts?.esManual);
         const cleanQR = (qrText || '').trim();
         if(!cleanQR) return;
         const estadoRegistro = 'Salida';
@@ -25839,14 +25912,24 @@ window.registrarAsistenciaTS = async (qrText) => {
             return;
         }
 
+        const tituloSalida = esManual
+            ? "⚠️ Registro de Salida Manual — Presentar Credencial"
+            : "Registro de Salida del Plantel";
+        const mensajeSalida = esManual
+            ? `Estimado padre de familia/tutor:\nTu hijo(a) ${alu.nombre} ha registrado su salida del plantel de forma MANUAL (sin credencial) el día de hoy a las ${horaActual}.\n\n🪪 AVISO IMPORTANTE: Recuerda que tu hijo(a) debe presentar su credencial escolar al ingresar y salir del plantel para hacer más rápido el acceso a la escuela y su salida.`
+            : `Estimado padre de familia/tutor: \nTu hijo(a) ${alu.nombre} ha registrado su salida del plantel el día de hoy a las ${horaActual}.`;
+
         const { error: comErr } = await window.insertarComunicadoSeguro([{
             autor_id: uRes.data.user?.id,
-            titulo: "Registro de Salida del Plantel",
-            mensaje: `Estimado padre de familia/tutor: \nTu hijo(a) ${alu.nombre} ha registrado su salida del plantel el día de hoy a las ${horaActual}.`,
+            titulo: tituloSalida,
+            mensaje: mensajeSalida,
             audiencia: `Alumno_${alu.id}`,
             plantel_id: pId || state.plantelId
         }]);
         if(comErr) console.error("Error al notificar salida:", comErr);
+        if (esManual && window.showToast) {
+            window.showToast("Salida manual registrada. Se envió aviso de credencial al tutor.", "info");
+        }
 
         const feedback = document.getElementById('ts-feedback');
         if(feedback) {
@@ -25856,7 +25939,7 @@ window.registrarAsistenciaTS = async (qrText) => {
                     <i class="fa-solid fa-circle-check" style="font-size:2.5rem;"></i>
                     <div style="text-align:left;">
                         <div style="font-size:0.75rem; opacity:0.9; font-weight:bold; letter-spacing:1px; text-transform:uppercase;">
-                            SALIDA REGISTRADA
+                            ${esManual ? 'SALIDA MANUAL REGISTRADA (AVISO CREDENCIAL ENVIADO)' : 'SALIDA REGISTRADA'}
                         </div>
                         <div style="font-size:1.2rem; font-weight:800; line-height:1.2;">${alu.nombre}</div>
                         <div style="font-size:0.8rem; margin-top:3px; opacity:0.9;">${horaActual}</div>
@@ -25900,7 +25983,8 @@ window.activarModoAnticipada = () => {
     }
 };
 
-window.prepararSalidaAnticipada = async (qrText) => {
+window.prepararSalidaAnticipada = async (qrText, opts = {}) => {
+    window._salidaAnticipadaEsManual = Boolean(opts?.esManual);
     const cleanQR = (qrText || '').trim();
     const matInput = document.getElementById('inSalidaAntMatricula');
     const idInput = document.getElementById('inSalidaAntAlumnoId');
@@ -26023,14 +26107,30 @@ window.registrarSalidaAnticipada = async () => {
         }]);
         if(error) throw error;
 
-        const { error: comErr } = await supabaseClient.from('comunicados').insert([{
-            autor_id: uRes.data.user?.id,
-            titulo: "Aviso de Salida Anticipada",
-            mensaje: `Estimado padre de familia/tutor:\nTu hijo(a) ${alu.nombre} ha registrado una salida anticipada del plantel hoy a las ${horaActual}.\n\nMotivo: ${motivo}\nRecogido por: ${recoge}`,
-            audiencia: `Alumno_${alu.id}`,
-            plantel_id: pId || state.plantelId
-        }]);
+        const esManualAnt = Boolean(window._salidaAnticipadaEsManual);
+        const tituloAnt = esManualAnt
+            ? "⚠️ Aviso de Salida Anticipada Manual — Presentar Credencial"
+            : "Aviso de Salida Anticipada";
+        const mensajeAnt = `Estimado padre de familia/tutor:\nTu hijo(a) ${alu.nombre} ha registrado una salida anticipada del plantel hoy a las ${horaActual}.\n\nMotivo: ${motivo}\nRecogido por: ${recoge}` +
+            (esManualAnt ? `\n\n🪪 AVISO IMPORTANTE: El registro se realizó de forma MANUAL (sin credencial). Recuerda que tu hijo(a) debe presentar su credencial escolar al ingresar y salir del plantel para hacer más rápido el acceso a la escuela y su salida.` : '');
+
+        const { error: comErr } = await (window.insertarComunicadoSeguro
+            ? window.insertarComunicadoSeguro([{
+                autor_id: uRes.data.user?.id,
+                titulo: tituloAnt,
+                mensaje: mensajeAnt,
+                audiencia: `Alumno_${alu.id}`,
+                plantel_id: pId || state.plantelId
+            }])
+            : supabaseClient.from('comunicados').insert([{
+                autor_id: uRes.data.user?.id,
+                titulo: tituloAnt,
+                mensaje: mensajeAnt,
+                audiencia: `Alumno_${alu.id}`,
+                plantel_id: pId || state.plantelId
+            }]));
         if(comErr) console.error("Error al notificar salida anticipada:", comErr);
+        window._salidaAnticipadaEsManual = false;
 
         window.showToast(`Salida anticipada de ${alu.nombre} registrada correctamente.`, "success");
         document.getElementById('modalSalidaAnticipada').style.display = 'none';
@@ -26049,6 +26149,7 @@ window.registrarSalidaAnticipada = async () => {
         console.error(e);
         window.showToast("Error al registrar salida: " + e.message, "error");
     } finally {
+        window._salidaAnticipadaEsManual = false;
         btn.innerHTML = oldHtml;
         btn.disabled = false;
     }
@@ -26473,13 +26574,13 @@ window.showExpedienteLateral = () => {
    document.getElementById('expedienteDrawer').style.display = 'block';
 };
 
-window.triggerScanSuccess = (nombre = "Alumno", estado = "Asistencia", reportesPendientes = 0, citatoriosPendientes = 0) => {
+window.triggerScanSuccess = (nombre = "Alumno", estado = "Asistencia", reportesPendientes = 0, citatoriosPendientes = 0, esManual = false) => {
     // 1. Feedback visual para Prefectura
     const feedback = document.getElementById('pref-feedback');
     if(feedback) {
         let color = 'var(--success)';
         let icon = 'fa-circle-check';
-        let txtStatus = 'PASE DE LISTA: COMPLETO ✅';
+        let txtStatus = esManual ? 'REGISTRO MANUAL (AVISO CREDENCIAL ENVIADO) ✅' : 'PASE DE LISTA: COMPLETO ✅';
         let textColor = 'white';
         let borderColor = 'transparent';
         
@@ -26503,7 +26604,7 @@ window.triggerScanSuccess = (nombre = "Alumno", estado = "Asistencia", reportesP
                 <div style="text-align:left;">
                     <div style="font-size:0.75rem; opacity:0.9; font-weight:800; letter-spacing:1px;">${txtStatus}</div>
                     <div style="font-size:1.2rem; font-weight:700; margin-top:2px;">${nombre}</div>
-                    <div style="font-size:0.85rem; opacity:0.8; font-weight:600;">Ingreso: ${estado}</div>
+                    <div style="font-size:0.85rem; opacity:0.8; font-weight:600;">Ingreso: ${estado}${esManual ? ' · Manual (sin credencial)' : ''}</div>
                 </div>
             </div>
         `;

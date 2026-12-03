@@ -243,6 +243,9 @@ create policy "Staff inserta reportes" on public.reportes_conducta for insert to
 create policy "Apoyo resuelve reportes" on public.reportes_conducta for update to authenticated using(
   (select rol from public.perfiles where id = auth.uid()) in ('apoyo', 'admin')
 );
+create policy "Docente y staff eliminan reportes" on public.reportes_conducta for delete to authenticated using(
+  autor_id = auth.uid() or (select rol::text from public.perfiles where id = auth.uid()) in ('admin', 'directivo', 'apoyo')
+);
 
 -- 10. STORAGE: EXPEDIENTES ALUMNOS
 insert into storage.buckets (id, name, public) 
@@ -302,6 +305,14 @@ CREATE POLICY "Permitir creacion de comunicados" ON public.comunicados
     FOR INSERT
     WITH CHECK (
         (SELECT rol FROM perfiles WHERE perfiles.id = auth.uid()) IN ('admin', 'directivo', 'apoyo', 'maestro', 'secretaria_direccion', 'biblioteca')
+    );
+
+CREATE POLICY "Docente y staff eliminan comunicados" ON public.comunicados
+    FOR DELETE
+    TO authenticated
+    USING (
+        autor_id = auth.uid()
+        OR (SELECT rol::text FROM public.perfiles WHERE id = auth.uid()) IN ('admin', 'directivo', 'apoyo')
     );
 
 -- =======================================================
@@ -888,6 +899,14 @@ CREATE TABLE IF NOT EXISTS public.intervenciones_conducta (
 ALTER TABLE public.citatorios ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.seguimientos_sociales ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.intervenciones_conducta ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Docente y staff eliminan citatorios" ON public.citatorios
+    FOR DELETE
+    TO authenticated
+    USING (
+        emisor_id = auth.uid()
+        OR (SELECT rol::text FROM public.perfiles WHERE id = auth.uid()) IN ('admin', 'directivo', 'apoyo')
+    );
 
 -- Aplicar Escudo Multi-Tenant a las nuevas tablas
 DO $$ 
