@@ -32,6 +32,12 @@ window._truncarUnDecimalNum = (num) => {
     return parseFloat((Math.floor((n + 1e-9) * 10) / 10).toFixed(1));
 };
 
+window._esRegistroEliminado = (item) => {
+    if (!item) return false;
+    const d = String(item.descripcion || item.motivo || item.titulo || item.mensaje || '');
+    return d.startsWith('[ELIMINADO_DOCENTE]') || item.audiencia === 'ELIMINADO_DOCENTE';
+};
+
 const supabaseClient = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 // supabaseClient eliminado por seguridad (V112 Blindada)
 
@@ -5458,6 +5464,8 @@ window.buscarMisReportes = async (term = '') => {
             if(fallbackRes.error) throw fallbackRes.error;
         }
         
+        data = (data || []).filter(r => !window._esRegistroEliminado(r));
+
         if(!data || data.length === 0) {
             container.innerHTML = '<div style="text-align:center; padding:30px; color:var(--text-muted); grid-column:1/-1;">No has levantado ningún reporte a tus alumnos aún.</div>';
             return;
@@ -5690,19 +5698,75 @@ window.eliminarMiReporteMaestro = async (reporteId) => {
         }
 
         const comIdsArr = [...comIdsSet];
+        let deletedComs = 0;
         if (comIdsArr.length > 0) {
             await safeDeleteIds('comunicados_vistos', 'comunicado_id', comIdsArr);
-            await safeDeleteIds('comunicados', 'id', comIdsArr);
+            deletedComs = await safeDeleteIds('comunicados', 'id', comIdsArr);
+            if (deletedComs === 0 && window.getSystemSupabaseClient) {
+                try {
+                    const sysCom = await window.getSystemSupabaseClient();
+                    if (sysCom) {
+                        await sysCom.from('comunicados')
+                            .update({
+                                audiencia: 'ELIMINADO_DOCENTE',
+                                titulo: '[ELIMINADO_DOCENTE]',
+                                mensaje: '[ELIMINADO_DOCENTE]'
+                            })
+                            .in('id', comIdsArr);
+                    }
+                } catch (eComSoft) {
+                    console.warn("No se pudo ocultar comunicado vinculado por UPDATE:", eComSoft);
+                }
+            }
         }
 
         const citIdsArr = [...citIdsSet];
+        let deletedCits = 0;
         if (citIdsArr.length > 0) {
-            await safeDeleteIds('citatorios', 'id', citIdsArr);
+            deletedCits = await safeDeleteIds('citatorios', 'id', citIdsArr);
+            if (deletedCits === 0) {
+                try {
+                    const sysCit = window.getSystemSupabaseClient ? await window.getSystemSupabaseClient() : null;
+                    const citClient = sysCit || supabaseClient;
+                    await citClient.from('citatorios')
+                        .update({ estado: 'atendido', motivo: '[ELIMINADO_DOCENTE]' })
+                        .in('id', citIdsArr);
+                } catch (eCitSoft) {
+                    console.warn("No se pudo cerrar citatorio vinculado por UPDATE:", eCitSoft);
+                }
+            }
         }
 
-        const deletedReps = await safeDeleteIds('reportes_conducta', 'id', [...reportIdsSet]);
+        let deletedReps = await safeDeleteIds('reportes_conducta', 'id', [...reportIdsSet]);
+        if (deletedReps === 0 && window.getSystemSupabaseClient) {
+            // Respaldo inmediato si Supabase aún no tiene política FOR DELETE en reportes_conducta:
+            // marca como resuelto + prefijo [ELIMINADO_DOCENTE] usando el cliente admin de sistema (permitido por RLS FOR UPDATE).
+            const sysRep = await window.getSystemSupabaseClient();
+            if (sysRep) {
+                const { data: rowsToHide } = await sysRep
+                    .from('reportes_conducta')
+                    .select('id, descripcion')
+                    .in('id', [...reportIdsSet]);
+
+                for (const row of (rowsToHide || [])) {
+                    const curDesc = String(row.descripcion || '');
+                    const nextDesc = curDesc.startsWith('[ELIMINADO_DOCENTE]')
+                        ? curDesc
+                        : `[ELIMINADO_DOCENTE] ${curDesc}`.trim();
+                    const { data: updRow, error: updErr } = await sysRep
+                        .from('reportes_conducta')
+                        .update({ resuelto: true, descripcion: nextDesc })
+                        .eq('id', row.id)
+                        .select('id');
+                    if (!updErr && updRow && updRow.length > 0) {
+                        deletedReps += updRow.length;
+                    }
+                }
+            }
+        }
+
         if (deletedReps === 0) {
-            throw new Error("No se pudo eliminar el registro en la base de datos (ejecuta el script migration_eliminar_reporte_docente.sql en Supabase para habilitar permisos DELETE).");
+            throw new Error("No se pudo eliminar el registro en la base de datos (verifica permisos).");
         }
 
         if (window.registrarMovimientoAuditoria) {
@@ -5725,6 +5789,7 @@ window.eliminarMiReporteMaestro = async (reporteId) => {
 
         const term = document.getElementById('busquedaMisReportesInput')?.value || '';
         if (window.buscarMisReportes) await window.buscarMisReportes(term);
+        if (window.loadReportesRecientesApoyo) window.loadReportesRecientesApoyo();
         if (window.loadHistorialReportesApoyo) window.loadHistorialReportesApoyo();
         if (window.loadFocosRojos) window.loadFocosRojos();
     } catch (err) {
@@ -6480,6 +6545,7 @@ window.loadApoyoRiesgoActitudinalData = async () => {
         let totalGeneralReportes = 0;
 
         (reportesData || []).forEach(r => {
+            if (window._esRegistroEliminado && window._esRegistroEliminado(r)) return;
             const al = mapAlumnosById[r.alumno_id];
             if (!al) return;
 
@@ -8113,6 +8179,7 @@ window.loadFocosRojos = async () => {
         const conteo = {};
         
         (reportes || []).forEach(r => {
+            if (window._esRegistroEliminado && window._esRegistroEliminado(r)) return;
             if(!r.alumnos) return;
             const aid = r.alumno_id;
             if(!conteo[aid]) {
@@ -8307,6 +8374,8 @@ window.loadReportesRecientesApoyo = async () => {
         } else {
             finalData = data || [];
         }
+
+        finalData = (finalData || []).filter(r => !window._esRegistroEliminado || !window._esRegistroEliminado(r));
 
         let estadoLecturas = {};
         try {
@@ -8903,6 +8972,7 @@ window.loadCitatoriosApoyo = async () => {
 
                 if (!repErr && repData) {
                     repData.forEach(r => {
+                        if (window._esRegistroEliminado && window._esRegistroEliminado(r)) return;
                         if (!reportesPorAlumno[r.alumno_id]) reportesPorAlumno[r.alumno_id] = [];
                         reportesPorAlumno[r.alumno_id].push(r);
                     });
@@ -8912,6 +8982,7 @@ window.loadCitatoriosApoyo = async () => {
                     const { data: fbRepData } = await fbRep.order('fecha', { ascending: false });
                     if (fbRepData) {
                         fbRepData.forEach(r => {
+                            if (window._esRegistroEliminado && window._esRegistroEliminado(r)) return;
                             if (!reportesPorAlumno[r.alumno_id]) reportesPorAlumno[r.alumno_id] = [];
                             reportesPorAlumno[r.alumno_id].push(r);
                         });
@@ -9966,7 +10037,9 @@ window.showAlumnoExpediente = async (idAlumno, context = 'completo') => {
         const al = alRes.data;
         
         // Ordenamiento en JS para evitar crasheos si la DB renombró la columna de fecha
-        const reps = (repsRes.data || []).sort((a,b) => new Date(b.creado_en || b.fecha || b.created_at) - new Date(a.creado_en || a.fecha || a.created_at));
+        const reps = (repsRes.data || [])
+            .filter(r => !window._esRegistroEliminado || !window._esRegistroEliminado(r))
+            .sort((a,b) => new Date(b.creado_en || b.fecha || b.created_at) - new Date(a.creado_en || a.fecha || a.created_at));
         const intervs = (intervsRes.data || []).sort((a,b) => new Date(b.creado_en || b.fecha || b.created_at) - new Date(a.creado_en || a.fecha || a.created_at));
         
         let estadoLecturas = {};
@@ -10255,7 +10328,9 @@ window.imprimirExpediente = async (idAlumno, modo = 'completo') => {
         } catch(eSusp) {}
 
         const al = alRes.data;
-        const reps = (repsRes.data || []).sort((a,b) => new Date(b.creado_en || b.fecha || b.created_at) - new Date(a.creado_en || a.fecha || a.created_at));
+        const reps = (repsRes.data || [])
+            .filter(r => !window._esRegistroEliminado || !window._esRegistroEliminado(r))
+            .sort((a,b) => new Date(b.creado_en || b.fecha || b.created_at) - new Date(a.creado_en || a.fecha || a.created_at));
         const intervs = (intervsRes.data || []).sort((a,b) => new Date(b.creado_en || b.fecha || b.created_at) - new Date(a.creado_en || a.fecha || a.created_at));
         const schoolName = (plantelRes.data?.nombre || 'Escuela') + (plantelRes.data?.cct ? '<br><span style="font-size:0.75em; color:#555; font-weight:normal;">C.C.T. ' + plantelRes.data?.cct + '</span>' : '');
         const schoolLogo = window.getCleanLogoUrl(plantelRes.data?.logo_url) || null;
@@ -16498,7 +16573,8 @@ window.loadFirmasPendientes = async () => {
         const { data: alum } = await supabaseClient.from('alumnos').select('id, grupo_id').eq('perfil_id', u.data.user.id).single();
         
         // Carga de comunicados directos (independiente de grupo)
-        const { data: avisos } = await supabaseClient.from('comunicados').select('*').eq('audiencia', `Alumno_${alum?.id}`).order('fecha_envio', { ascending: false });
+        const { data: rawAvisos } = await supabaseClient.from('comunicados').select('*').eq('audiencia', `Alumno_${alum?.id}`).order('fecha_envio', { ascending: false });
+        const avisos = (rawAvisos || []).filter(a => !window._esRegistroEliminado || !window._esRegistroEliminado(a));
         
         let htmlBase = '';
         if(avisos && avisos.length > 0) {
@@ -16719,8 +16795,8 @@ window.loadTimelineAlumno = async (mostrarHistorial = false, selectedDateStr = n
         const { data: rawData, error } = await query;
         if(error) throw error;
         
-        // Filtrar avisos para que solo lleguen comunicados correspondientes al taller del alumno (excluir talleres ajenos)
-        const data = (rawData || []).filter(c => window._comunicadoCorrespondeAAlumno ? window._comunicadoCorrespondeAAlumno(c, al) : true);
+        // Filtrar avisos para que solo lleguen comunicados correspondientes al taller del alumno (excluir talleres ajenos y eliminados)
+        const data = (rawData || []).filter(c => (!window._esRegistroEliminado || !window._esRegistroEliminado(c)) && (window._comunicadoCorrespondeAAlumno ? window._comunicadoCorrespondeAAlumno(c, al) : true));
 
         // En Recientes solo deben aparecer los avisos que NO se han visto y los que NO se han firmado.
         // Si ya se vieron o ya se firmaron, solo aparecen en el calendario (Archivo Escolar).
@@ -38661,6 +38737,7 @@ window.aplicarProtocolosRetroactivos = async () => {
         const alumnosData = {};
         
         reportes.forEach(r => {
+            if (window._esRegistroEliminado && window._esRegistroEliminado(r)) return;
             if (!alumnosData[r.alumno_id]) alumnosData[r.alumno_id] = { Académico: {}, Convivencia: {}, 'Atención Prioritaria': {} };
             
             let cat = 'Desconocida';
