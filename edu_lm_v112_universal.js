@@ -18108,18 +18108,32 @@ window._notificarIncumplimientoActividad = async ({ actividadId, alumnoIds = [],
 };
 
 window.finalizarActividad = async (id) => {
-    if(!confirm("¿Deseas cerrar esta actividad? Se moverá al archivo pero podrás reabrirla si necesitas evaluar más alumnos. Además, se enviará un aviso automático a los alumnos que no cumplieron con la actividad.")) return;
-
     try {
-        // v117: Notificar automáticamente a quienes no cumplieron
-        // 1. Obtener detalles de la actividad
+        // 0. Sincronizar primero cualquier calificación pendiente en la cola offline
+        if (window._obtenerColaEvaluaciones) {
+            const colaInicial = window._obtenerColaEvaluaciones() || [];
+            if (colaInicial.length > 0 && window._procesarColaEvaluacionesPendientes) {
+                if (window.showToast) window.showToast("Sincronizando calificaciones pendientes antes de cerrar...", "info");
+                await window._procesarColaEvaluacionesPendientes();
+            }
+            const colaRestante = (window._obtenerColaEvaluaciones() || []).filter(it => it.actividad_id === id);
+            if (colaRestante.length > 0) {
+                return alert(`⚠️ No se puede cerrar esta actividad todavía.\n\nTienes ${colaRestante.length} calificación(es) de esta actividad pendientes de subir al servidor (revisa tu conexión a internet).\n\nEspera a que se sincronicen antes de cerrar para evitar enviar avisos de incumplimiento por error.`);
+            }
+        }
+
+        // 1. Obtener detalles de la actividad y pre-calcular resumen antes de confirmar
         const { data: act } = await supabaseClient.from('actividades_maestro')
             .select('id, titulo, grupo_id, target_grado, materia, maestro_id, plantel_id, rubro_name, fecha_creacion, creado_en')
             .eq('id', id).single();
 
+        let noCumplieron = [];
+        let conCeroIds = [];
+        let conNotaPositivaIds = [];
+        let todosAlumnos = [];
+
         if (act) {
             // 2. Obtener lista de alumnos (mismo grupo o tecnología)
-            let todosAlumnos = [];
             if(act.grupo_id) {
                 const { data } = await supabaseClient.from('alumnos').select('id, nombre').eq('plantel_id', act.plantel_id).eq('grupo_id', act.grupo_id).order('nombre');
                 todosAlumnos = data || [];
@@ -18158,10 +18172,6 @@ window.finalizarActividad = async (id) => {
             }
 
             // 4. Clasificar estrictamente: sin calificar / null / '' -> asignar 0; 0 -> incumplimiento; > 0 -> limpiar aviso
-            const noCumplieron = [];
-            const conCeroIds = [];
-            const conNotaPositivaIds = [];
-
             (todosAlumnos || []).forEach(a => {
                 const rawCal = evalPorAlumno.get(a.id);
                 const hasVal = rawCal !== undefined && rawCal !== null && String(rawCal).trim() !== '';
@@ -18178,7 +18188,17 @@ window.finalizarActividad = async (id) => {
                     }
                 }
             });
+        }
 
+        const totalAvisosCero = noCumplieron.length + conCeroIds.length;
+        const alertaMuchosSinNota = todosAlumnos.length >= 5 && (conNotaPositivaIds.length === 0 || noCumplieron.length >= Math.ceil(todosAlumnos.length * 0.5));
+        const resumenConfirm = alertaMuchosSinNota
+            ? `🚨 ¡ATENCIÓN! Estás por cerrar "${act?.titulo || 'esta actividad'}".\n\n• Con calificación (>0): ${conNotaPositivaIds.length} alumno(s)\n• Sin calificar (recibirán 0 automático): ${noCumplieron.length} alumno(s)\n• Ya con 0: ${conCeroIds.length} alumno(s)\n\nSe enviará aviso de INCUMPLIMIENTO a ${totalAvisosCero} alumno(s). Si te faltó guardar calificaciones, presiona CANCELAR.`
+            : `¿Deseas cerrar "${act?.titulo || 'esta actividad'}"?\n\n• Con calificación (>0): ${conNotaPositivaIds.length} alumno(s)\n• Sin calificar (recibirán 0 automático): ${noCumplieron.length} alumno(s)\n• Ya con 0: ${conCeroIds.length} alumno(s)\n\nSe enviará aviso de incumplimiento únicamente a los ${totalAvisosCero} alumno(s) con 0 o sin entrega.`;
+
+        if (!confirm(resumenConfirm)) return;
+
+        if (act) {
             // 5. Asignar 0 automático a quienes faltan y enviar comunicados solo para los 0 / sin entrega
             if(noCumplieron.length > 0) {
                 const dataEval = noCumplieron.map(al => ({
@@ -19491,6 +19511,12 @@ window.startEvalScanner = () => {
 };
 
 window.cerrarQREvaluacion = () => {
+    if (window._evalManualDirty) {
+        if (!confirm("⚠️ Tienes calificaciones escritas en Lista Manual que aún NO has guardado con el botón 'Guardar Calificaciones'.\n\n¿Seguro que deseas salir sin guardarlas?")) {
+            return;
+        }
+        window._evalManualDirty = false;
+    }
     const modal = document.getElementById('modalQREvaluacion');
     if (modal) modal.style.display = 'none';
     if(qrEvalScanner) {
@@ -19586,6 +19612,12 @@ window.guardarEvaluacionQR = async () => {
 };
 
 window.switchModoEval = (modo) => {
+    if (modo === 'qr' && window._evalManualDirty) {
+        if (!confirm("⚠️ Tienes calificaciones en Lista Manual sin guardar.\n\nSi cambias a Escáner QR sin presionar 'Guardar Calificaciones', se perderán los cambios no guardados. ¿Continuar?")) {
+            return;
+        }
+        window._evalManualDirty = false;
+    }
     const tabQR = document.getElementById('btnEvalQRTab');
     const tabManual = document.getElementById('btnEvalManualTab');
     const contQR = document.getElementById('contenedorEvalQR');
@@ -19712,7 +19744,7 @@ window.loadListaEvalManual = async () => {
                     <div style="font-size:0.75rem; color:var(--text-muted);">${al.matricula || 'Sin matrícula'}</div>
                 </div>
                 <div style="display:flex; gap:5px; align-items:center;">
-                    <input type="text" inputmode="decimal" pattern="[0-9]*(\.[0-9]+)?" id="in_eval_${al.id}" data-alumnoid="${al.id}" class="form-input eval-manual-input" style="width:70px; margin:0; text-align:center; border-color:${nota ? 'var(--success)' : 'var(--border)'}" placeholder="-" value="${nota}">
+                    <input type="text" inputmode="decimal" pattern="[0-9]*(\.[0-9]+)?" id="in_eval_${al.id}" data-alumnoid="${al.id}" class="form-input eval-manual-input" style="width:70px; margin:0; text-align:center; border-color:${nota ? 'var(--success)' : 'var(--border)'}" placeholder="-" value="${nota}" oninput="window._evalManualDirty = true; this.style.borderColor='var(--warning)';">
                 </div>
             </div>`;
         });
@@ -19725,6 +19757,7 @@ window.loadListaEvalManual = async () => {
             </div>
         `;
         
+        window._evalManualDirty = false;
         contenedor.innerHTML = html;
         
     } catch(err) {
@@ -19861,9 +19894,11 @@ window.llenarTodaEvaluacionManual = async () => {
         valorInicial: '10',
         permitirBorrar: false
     });
-    if(newVal === null || newVal === "") return;
+    if(newVal === null) return;
+    const valorStr = (typeof newVal === 'object' && newVal.valor !== undefined) ? String(newVal.valor).trim() : String(newVal).trim();
+    if(valorStr === "") return;
     
-    const num = parseFloat(newVal);
+    const num = parseFloat(valorStr.replace(',', '.'));
     if(isNaN(num) || num < 0 || num > 10) return alert('Ingrese una calificación válida entre 0 y 10.');
 
     const inputs = document.querySelectorAll('.eval-manual-input');
@@ -19873,6 +19908,7 @@ window.llenarTodaEvaluacionManual = async () => {
         const row = document.getElementById(`row_eval_${input.getAttribute('data-alumnoid')}`);
         if(row) row.style.borderColor = 'var(--primary)';
     });
+    window._evalManualDirty = true;
 };
 
 window.guardarTodasEvaluacionesManual = async () => {
@@ -19912,6 +19948,7 @@ window.guardarTodasEvaluacionesManual = async () => {
           .upsert(toSave, { onConflict: 'actividad_id,alumno_id' });
         
         if(error) throw error;
+        window._evalManualDirty = false;
 
         if (window._notificarIncumplimientoActividad) {
             const zeroIds = toSave.filter(s => parseFloat(s.calificacion) === 0).map(s => s.alumno_id);
@@ -20460,6 +20497,11 @@ window._procesarColaEvaluacionesPendientes = async () => {
         // Si aún quedaron pendientes, reintentar automáticamente en 5 segundos
         const restantes = window._obtenerColaEvaluaciones();
         if (restantes.length > 0) {
+            const nowMs = Date.now();
+            if (window.showToast && (!window._lastSyncWarnToast || (nowMs - window._lastSyncWarnToast) > 20000)) {
+                window._lastSyncWarnToast = nowMs;
+                window.showToast(`⚠️ ${restantes.length} calificación(es) pendientes de subir al servidor. Revisa tu conexión.`, "warning");
+            }
             setTimeout(window._procesarColaEvaluacionesPendientes, 5000);
         }
     }
@@ -22633,7 +22675,14 @@ window.evaluarActividadMasiva = async (actividadId, actTitulo) => {
     // 2. Recalcular promedios de todas las filas y estadísticas
     window.recalcularEstadisticasLista();
 
-    if (window.showToast) window.showToast("Calificaciones masivas asignadas", "success");
+    if (window.showToast) {
+        window.showToast(
+            navigator.onLine === false
+                ? "Calificaciones guardadas en este dispositivo (sin internet, pendiente de subir)"
+                : "Calificaciones asignadas, sincronizando con el servidor...",
+            navigator.onLine === false ? "warning" : "info"
+        );
+    }
 
     // 3. Respaldo instantáneo local a prueba de desconexiones
     const pId = state.plantelId || '';
@@ -22703,7 +22752,14 @@ window.editarCalificacionLista = async (alumnoId, actividadId, currentCal, actTi
             return alert("Calificación inválida. Debe ser un número entre 0 y 10.");
         }
         window._aplicarCalificacionEnPunto(alumnoId, actividadId, numVal, actTitulo, nombreAlumnoMostrado);
-        if (window.showToast) window.showToast("Guardado", "success");
+        if (window.showToast) {
+            window.showToast(
+                navigator.onLine === false
+                    ? "Guardado local (sin internet, pendiente de subir)"
+                    : "Guardando en servidor...",
+                navigator.onLine === false ? "warning" : "info"
+            );
+        }
     }
 
     // Si la acción fue avanzar al siguiente y existe siguiente alumno, encadenar de inmediato sin trabas

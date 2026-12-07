@@ -1,4 +1,4 @@
-const CACHE_NAME = 'edulm-cache-v260';
+const CACHE_NAME = 'edulm-cache-v261';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
