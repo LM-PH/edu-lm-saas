@@ -102,6 +102,62 @@ window.insertarComunicadoSeguro = async (payload) => {
     return { data: null, error: new Error("No fue posible registrar la notificación de comunicado.") };
 };
 
+window._eliminarComunicadosSeguro = async (ids) => {
+    const cleanIds = [...new Set((ids || []).filter(Boolean))];
+    if (cleanIds.length === 0) return 0;
+
+    let deletedTotal = 0;
+    const chunkSize = 100;
+    for (let i = 0; i < cleanIds.length; i += chunkSize) {
+        const chunk = cleanIds.slice(i, i + chunkSize);
+        let chunkDeleted = 0;
+
+        try {
+            await supabaseClient.from('comunicados_vistos').delete().in('comunicado_id', chunk);
+            const { data: d1, error: e1 } = await supabaseClient
+                .from('comunicados')
+                .delete()
+                .in('id', chunk)
+                .select('id');
+            if (!e1 && d1 && d1.length > 0) {
+                chunkDeleted = d1.length;
+            }
+        } catch (errDirect) {
+            console.warn("Aviso al eliminar comunicados directamente:", errDirect);
+        }
+
+        if (chunkDeleted < chunk.length && window.getSystemSupabaseClient) {
+            try {
+                const sys = await window.getSystemSupabaseClient();
+                if (sys) {
+                    await sys.from('comunicados_vistos').delete().in('comunicado_id', chunk);
+                    const { data: d2, error: e2 } = await sys
+                        .from('comunicados')
+                        .delete()
+                        .in('id', chunk)
+                        .select('id');
+                    if (!e2 && d2 && d2.length > 0) {
+                        chunkDeleted = Math.max(chunkDeleted, d2.length);
+                    } else if (chunkDeleted === 0) {
+                        await sys.from('comunicados')
+                            .update({
+                                audiencia: 'ELIMINADO_DOCENTE',
+                                titulo: '[ELIMINADO_DOCENTE]',
+                                mensaje: '[ELIMINADO_DOCENTE]'
+                            })
+                            .in('id', chunk);
+                        chunkDeleted = chunk.length;
+                    }
+                }
+            } catch (errSys) {
+                console.warn("Aviso al eliminar comunicados vía canal seguro:", errSys);
+            }
+        }
+        deletedTotal += chunkDeleted;
+    }
+    return deletedTotal;
+};
+
 // Canal seguro para concluir / autosanar autorizaciones de calificaciones
 window.marcarAutorizacionComoCompletada = async ({
     plantelId,
@@ -3599,7 +3655,7 @@ window.loadComunicadosAdmin = async (fechaFiltro = null) => {
                         <span style="font-size:0.7rem; background:${color}22; color:${color}; padding:2px 8px; border-radius:20px; white-space:nowrap; font-weight:600;">${audText}</span>
                     </div>
                 </div>
-                <p style="font-size:0.85rem; color:var(--text-main); margin:0 0 8px 0; white-space:pre-wrap;">${(c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').trim()}</p>
+                <p style="font-size:0.85rem; color:var(--text-main); margin:0 0 8px 0; white-space:pre-wrap;">${(c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').replace(/\[REF_ACT:.*?\]/gi, '').trim()}</p>
                 <div style="font-size:0.75rem; color:var(--text-muted);">
                     <i class="fa-regular fa-clock"></i> ${date} &nbsp;|&nbsp; <i class="fa-solid fa-user"></i> ${autor}
                 </div>
@@ -16920,7 +16976,7 @@ window.loadTimelineAlumno = async (mostrarHistorial = false, selectedDateStr = n
                }
            }
            
-           let msgLimpio = (c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').trim();
+           let msgLimpio = (c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').replace(/\[REF_ACT:.*?\]/gi, '').trim();
            if (window._reconciliarMensajeBoleta && (c.tipo === 'reporte_academico_automatico' || (c.titulo || '').includes('BOLETA') || (c.titulo || '').includes('MEJORA') || (c.titulo || '').includes('ADVERTENCIA') || (c.titulo || '').includes('EXCELENCIA'))) {
                msgLimpio = window._reconciliarMensajeBoleta(msgLimpio, window._alumnoByMateriaCache || {}, window._alumnoRealGradesCache || {});
            }
@@ -17936,14 +17992,14 @@ window.loadActividadesMaestro = async () => {
 window._notificarIncumplimientoActividad = async ({ actividadId, alumnoIds = [], eliminarParaIds = [], actData = null }) => {
     try {
         if (!actividadId) return;
-        const addIds = [...new Set((alumnoIds || []).filter(Boolean))];
-        const remIds = [...new Set((eliminarParaIds || []).filter(Boolean))];
-        if (addIds.length === 0 && remIds.length === 0) return;
+        const addIdsRaw = [...new Set((alumnoIds || []).filter(Boolean))];
+        const remIdsSet = new Set((eliminarParaIds || []).filter(Boolean));
+        if (addIdsRaw.length === 0 && remIdsSet.size === 0) return;
 
         let act = actData;
         if (!act || !act.titulo || !act.maestro_id) {
             const { data } = await supabaseClient.from('actividades_maestro')
-                .select('id, titulo, materia, maestro_id, plantel_id, rubro_name')
+                .select('id, titulo, materia, maestro_id, plantel_id, rubro_name, fecha_creacion, creado_en')
                 .eq('id', actividadId).maybeSingle();
             act = data;
         }
@@ -17952,32 +18008,69 @@ window._notificarIncumplimientoActividad = async ({ actividadId, alumnoIds = [],
         const titClean = String(act.titulo).trim();
         const titNorm = titClean.toLowerCase();
         const rubroNorm = String(act.rubro_name || '').trim().toLowerCase();
-        if (titNorm.includes('asistencia') || titNorm.includes('disciplina') || rubroNorm.includes('asistencia') || rubroNorm.includes('disciplina')) {
+        const esNoTarea = (t) => t.includes('asistencia') || t.includes('attendance') || t.includes('pase de lista') || t.includes('disciplina');
+        if (esNoTarea(titNorm) || esNoTarea(rubroNorm)) {
             return;
         }
 
         const pId = act.plantel_id || state.plantelId;
+        const matNorm = String(act.materia || '').trim().toLowerCase();
 
+        // Guardia estricta contra la BD: nunca enviar incumplimiento si ya tiene calificación > 0
+        let addIds = addIdsRaw;
+        if (addIdsRaw.length > 0) {
+            try {
+                const { data: evCheck } = await supabaseClient.from('evaluaciones_actividades')
+                    .select('alumno_id, calificacion')
+                    .eq('actividad_id', actividadId)
+                    .in('alumno_id', addIdsRaw);
+                const posSet = new Set();
+                (evCheck || []).forEach(ev => {
+                    const v = parseFloat(ev.calificacion);
+                    if (!isNaN(v) && v > 0) {
+                        posSet.add(ev.alumno_id);
+                        remIdsSet.add(ev.alumno_id);
+                    }
+                });
+                if (posSet.size > 0) {
+                    addIds = addIdsRaw.filter(id => !posSet.has(id));
+                }
+            } catch (eEvChk) {
+                console.warn("Aviso verificando calificaciones antes de incumplimiento:", eEvChk);
+            }
+        }
+
+        const matchComAct = (c) => {
+            const msg = String(c.mensaje || '');
+            const refM = msg.match(/\[REF_ACT:\s*([a-f0-9-]+)\]/i);
+            if (refM && refM[1]) return refM[1] === actividadId;
+
+            const cTit = String(c.titulo || '').replace(/^🔔\s*INCUMPLIMIENTO:\s*/i, '').trim().toLowerCase();
+            if (cTit !== titNorm) return false;
+            if (act.maestro_id && c.autor_id && c.autor_id !== act.maestro_id) return false;
+            if (matNorm) {
+                const matM = msg.match(/en la asignatura de ([^.\n]+)/i);
+                if (matM && matM[1] && matM[1].trim().toLowerCase() !== matNorm) return false;
+            }
+            const actCreatedStr = act.fecha_creacion || act.creado_en;
+            if (actCreatedStr && c.fecha_envio) {
+                const actMs = new Date(actCreatedStr).getTime();
+                const comMs = new Date(c.fecha_envio).getTime();
+                if (!isNaN(actMs) && !isNaN(comMs) && comMs < actMs - 120000) return false;
+            }
+            return true;
+        };
+
+        const remIds = [...remIdsSet];
         if (remIds.length > 0) {
             const remAuds = remIds.map(id => `Alumno_${id}`);
             const { data: prevComs } = await supabaseClient.from('comunicados')
-                .select('id, titulo, audiencia')
+                .select('id, titulo, audiencia, mensaje, autor_id, fecha_envio')
                 .in('audiencia', remAuds)
                 .ilike('titulo', '%INCUMPLIMIENTO%');
-            const toDeleteIds = (prevComs || []).filter(c => {
-                const cTit = String(c.titulo || '').replace(/^🔔\s*INCUMPLIMIENTO:\s*/i, '').trim().toLowerCase();
-                return cTit === titNorm;
-            }).map(c => c.id);
-            if (toDeleteIds.length > 0) {
-                await supabaseClient.from('comunicados_vistos').delete().in('comunicado_id', toDeleteIds);
-                const { error: delErr } = await supabaseClient.from('comunicados').delete().in('id', toDeleteIds);
-                if (delErr && window.getSystemSupabaseClient) {
-                    const sys = await window.getSystemSupabaseClient();
-                    if (sys) {
-                        await sys.from('comunicados_vistos').delete().in('comunicado_id', toDeleteIds);
-                        await sys.from('comunicados').delete().in('id', toDeleteIds);
-                    }
-                }
+            const toDeleteIds = (prevComs || []).filter(matchComAct).map(c => c.id);
+            if (toDeleteIds.length > 0 && window._eliminarComunicadosSeguro) {
+                await window._eliminarComunicadosSeguro(toDeleteIds);
             }
         }
 
@@ -17985,14 +18078,13 @@ window._notificarIncumplimientoActividad = async ({ actividadId, alumnoIds = [],
 
         const addAuds = addIds.map(id => `Alumno_${id}`);
         const { data: existingComs } = await supabaseClient.from('comunicados')
-            .select('titulo, audiencia')
+            .select('titulo, audiencia, mensaje, autor_id, fecha_envio')
             .in('audiencia', addAuds)
             .ilike('titulo', '%INCUMPLIMIENTO%');
 
         const alreadyNotified = new Set();
         (existingComs || []).forEach(c => {
-            const cTit = String(c.titulo || '').replace(/^🔔\s*INCUMPLIMIENTO:\s*/i, '').trim().toLowerCase();
-            if (cTit === titNorm) alreadyNotified.add(c.audiencia);
+            if (matchComAct(c)) alreadyNotified.add(c.audiencia);
         });
 
         const pendingIds = addIds.filter(id => !alreadyNotified.has(`Alumno_${id}`));
@@ -18001,7 +18093,7 @@ window._notificarIncumplimientoActividad = async ({ actividadId, alumnoIds = [],
         const notifs = pendingIds.map(alId => ({
             autor_id: act.maestro_id,
             titulo: `🔔 INCUMPLIMIENTO: ${titClean}`,
-            mensaje: `Se informa que el alumno no entregó o no cumplió con la actividad "${titClean}" en la asignatura de ${act.materia || 'la asignatura'}. \n\n⚠️ Nota: Debido al incumplimiento, se ha asignado una calificación de 0. Si el maestro lo permite, esta calificación aún puede ser modificada si el docente decide reabrir la actividad para una entrega extemporánea. Por favor, fomente el cumplimiento de sus tareas escolares.`,
+            mensaje: `Se informa que el alumno no entregó o no cumplió con la actividad "${titClean}" en la asignatura de ${act.materia || 'la asignatura'}. \n\n⚠️ Nota: Debido al incumplimiento, se ha asignado una calificación de 0. Si el maestro lo permite, esta calificación aún puede ser modificada si el docente decide reabrir la actividad para una entrega extemporánea. Por favor, fomente el cumplimiento de sus tareas escolares.\n\n[REF_ACT: ${actividadId}]`,
             audiencia: `Alumno_${alId}`,
             plantel_id: pId
         }));
@@ -18022,7 +18114,7 @@ window.finalizarActividad = async (id) => {
         // v117: Notificar automáticamente a quienes no cumplieron
         // 1. Obtener detalles de la actividad
         const { data: act } = await supabaseClient.from('actividades_maestro')
-            .select('id, titulo, grupo_id, target_grado, materia, maestro_id, plantel_id, rubro_name')
+            .select('id, titulo, grupo_id, target_grado, materia, maestro_id, plantel_id, rubro_name, fecha_creacion, creado_en')
             .eq('id', id).single();
 
         if (act) {
@@ -18037,18 +18129,57 @@ window.finalizarActividad = async (id) => {
             }
             if (todosAlumnos) todosAlumnos.sort(window._compararNombresAlumnos);
 
-            // 3. Obtener quienes ya tienen calificación
-            const { data: evaluados } = await supabaseClient.from('evaluaciones_actividades')
-                .select('alumno_id, calificacion')
-                .eq('actividad_id', id);
-            
-            const evaluadosIds = new Set((evaluados || []).map(e => e.alumno_id));
+            // 3. Obtener todas las calificaciones registradas (paginadas + cola offline pendiente)
+            const evalPorAlumno = new Map();
+            let offsetEv = 0;
+            const bSizeEv = 1000;
+            while (true) {
+                const { data: evaluadosPage, error: evPageErr } = await supabaseClient.from('evaluaciones_actividades')
+                    .select('alumno_id, calificacion')
+                    .eq('actividad_id', id)
+                    .range(offsetEv, offsetEv + bSizeEv - 1);
+                if (evPageErr) throw evPageErr;
+                (evaluadosPage || []).forEach(e => {
+                    if (e.alumno_id) evalPorAlumno.set(e.alumno_id, e.calificacion);
+                });
+                if (!evaluadosPage || evaluadosPage.length < bSizeEv) break;
+                offsetEv += bSizeEv;
+            }
 
-            // 4. Identificar quienes no tienen calificación aún + quienes ya tenían 0 manual
-            const noCumplieron = (todosAlumnos || []).filter(a => !evaluadosIds.has(a.id));
-            const conCeroIds = (evaluados || []).filter(e => parseFloat(e.calificacion) === 0).map(e => e.alumno_id);
+            // Respetar calificaciones pendientes en la cola offline antes de cerrar
+            if (window._obtenerColaEvaluaciones) {
+                try {
+                    const cola = window._obtenerColaEvaluaciones() || [];
+                    cola.filter(it => it.actividad_id === id).forEach(it => {
+                        if (it.es_borrado) evalPorAlumno.delete(it.alumno_id);
+                        else evalPorAlumno.set(it.alumno_id, it.calificacion);
+                    });
+                } catch(eCola) {}
+            }
 
-            // 5. Asignar 0 automático a quienes faltan y enviar comunicados deduplicados para todos los 0
+            // 4. Clasificar estrictamente: sin calificar / null / '' -> asignar 0; 0 -> incumplimiento; > 0 -> limpiar aviso
+            const noCumplieron = [];
+            const conCeroIds = [];
+            const conNotaPositivaIds = [];
+
+            (todosAlumnos || []).forEach(a => {
+                const rawCal = evalPorAlumno.get(a.id);
+                const hasVal = rawCal !== undefined && rawCal !== null && String(rawCal).trim() !== '';
+                if (!hasVal) {
+                    noCumplieron.push(a);
+                } else {
+                    const num = parseFloat(String(rawCal).replace(',', '.'));
+                    if (isNaN(num)) {
+                        noCumplieron.push(a);
+                    } else if (num === 0) {
+                        conCeroIds.push(a.id);
+                    } else if (num > 0) {
+                        conNotaPositivaIds.push(a.id);
+                    }
+                }
+            });
+
+            // 5. Asignar 0 automático a quienes faltan y enviar comunicados solo para los 0 / sin entrega
             if(noCumplieron.length > 0) {
                 const dataEval = noCumplieron.map(al => ({
                     actividad_id: id,
@@ -18057,15 +18188,17 @@ window.finalizarActividad = async (id) => {
                     fecha_evaluacion: new Date().toISOString(),
                     plantel_id: act.plantel_id || state.plantelId
                 }));
-                const { error: errZero } = await supabaseClient.from('evaluaciones_actividades').insert(dataEval);
+                const { error: errZero } = await supabaseClient.from('evaluaciones_actividades')
+                    .upsert(dataEval, { onConflict: 'actividad_id,alumno_id' });
                 if(errZero) console.error("Error al asignar 0 automático:", errZero);
             }
 
             const allZeroIds = [...noCumplieron.map(al => al.id), ...conCeroIds];
-            if (allZeroIds.length > 0 && window._notificarIncumplimientoActividad) {
+            if ((allZeroIds.length > 0 || conNotaPositivaIds.length > 0) && window._notificarIncumplimientoActividad) {
                 await window._notificarIncumplimientoActividad({
                     actividadId: id,
                     alumnoIds: allZeroIds,
+                    eliminarParaIds: conNotaPositivaIds,
                     actData: act
                 });
             }
@@ -22644,7 +22777,8 @@ window.justificarFaltaManual = async (alumnoId, fecha, rawVal) => {
             }).map(c => c.id);
 
             if (idsBorrar.length > 0) {
-                await supabaseClient.from('comunicados').delete().in('id', idsBorrar);
+                if (window._eliminarComunicadosSeguro) await window._eliminarComunicadosSeguro(idsBorrar);
+                else await supabaseClient.from('comunicados').delete().in('id', idsBorrar);
             }
         } catch(eClean) {
             console.error("Error al purgar comunicados:", eClean);
@@ -25174,8 +25308,44 @@ window.guardarAsistenciaQR = async (matricula, grupoId) => {
     } catch(e) { window.showToast("Error: " + e.message, "error"); }
 };
 
-window.confirmarCierreSesion = () => {
-    if(confirm("¿Seguro de CERRAR el pase de lista?\n\nMarcará FALTAS a los ausentes y enviará AVISOS de retardo.\n\n⚠️ IMPORTANTE: Una vez cerrado, NO se podrá volver a abrir hasta el próximo día de pase de lista. Solo se podrán justificar inasistencias.")) {
+window.confirmarCierreSesion = async () => {
+    let msgConfirm = "¿Seguro de CERRAR el pase de lista?\n\nMarcará FALTAS a los ausentes y enviará AVISOS de retardo.\n\n⚠️ IMPORTANTE: Una vez cerrado, NO se podrá volver a abrir hasta el próximo día de pase de lista. Solo se podrán justificar inasistencias.";
+    try {
+        const hoy = new Date().toLocaleDateString('en-CA');
+        const grupoId = String(window.currentAulaGrupoId || '');
+        const materia = (window.currentAulaMateria || 'N/A').trim();
+        if (grupoId && state.plantelId) {
+            let totalAlus = document.querySelectorAll('#listaAlumnosManual [id^="row_al_"]').length;
+            if (!totalAlus && !grupoId.startsWith('grado:')) {
+                const { count } = await supabaseClient.from('alumnos').select('*', { count: 'exact', head: true }).eq('plantel_id', state.plantelId).eq('grupo_id', grupoId);
+                totalAlus = count || 0;
+            }
+            let qHoy = supabaseClient.from('asistencias')
+                .select('alumno_id, estado, materia')
+                .or(`fecha.eq.${hoy},and(creado_en.gte.${hoy}T00:00:00Z,creado_en.lte.${hoy}T23:59:59.999Z)`)
+                .eq('plantel_id', state.plantelId);
+            if (!grupoId.startsWith('grado:')) qHoy = qHoy.eq('grupo_id', grupoId);
+            const { data: regHoy } = await qHoy;
+            const matLow = materia.toLowerCase();
+            const regMat = (regHoy || []).filter(r => {
+                const rm = (r.materia || '').trim().toLowerCase();
+                return rm === matLow || rm === '';
+            });
+            const conAsistencia = new Set(regMat.filter(r => r.estado === 'Asistencia' || r.estado === 'Retardo').map(r => r.alumno_id)).size;
+            const yaMarcados = new Set(regMat.map(r => r.alumno_id)).size;
+            const pendientes = Math.max(0, totalAlus - yaMarcados);
+
+            if (totalAlus > 0 && conAsistencia === 0 && pendientes > 0) {
+                msgConfirm = `🚨 ¡ALERTA! TIENES ${pendientes} ALUMNOS SIN MARCAR Y 0 ASISTENCIAS REGISTRADAS.\n\nSi cierras el pase ahora, el sistema pondrá FALTA AUTOMÁTICA a los ${pendientes} alumnos y enviará aviso de inasistencia a sus papás.\n\nSi querías pasar lista primero (botón "Asistencia a todos" o QR), presiona CANCELAR.`;
+            } else if (pendientes > 0) {
+                msgConfirm = `¿Seguro de CERRAR el pase de lista?\n\nHay ${pendientes} alumno(s) sin marcar a quienes se les asignará FALTA automática.\n\n⚠️ Una vez cerrado, NO se podrá volver a abrir hasta el próximo día de pase de lista.`;
+            }
+        }
+    } catch (eWarn) {
+        console.warn("Aviso en confirmarCierreSesion:", eWarn);
+    }
+
+    if (confirm(msgConfirm)) {
         window.finalizarSesionAsistencia().then(() => {
             if(window.loadListaAsistenciaManual) window.loadListaAsistenciaManual();
         });
@@ -25448,7 +25618,8 @@ window.finalizarSesionAsistencia = async () => {
                 }).map(c => c.id);
 
                 if (idsEliminar.length > 0) {
-                    await supabaseClient.from('comunicados').delete().in('id', idsEliminar);
+                    if (window._eliminarComunicadosSeguro) await window._eliminarComunicadosSeguro(idsEliminar);
+                    else await supabaseClient.from('comunicados').delete().in('id', idsEliminar);
                 }
             } catch(eClean) {
                 console.error("Error al purgar comunicados de alumnos presentes:", eClean);
@@ -35379,7 +35550,7 @@ window.loadComunicadosEnviadosMaestro = async () => {
                    ${badgeLectura}
                </div>
                <div style="font-size:0.8rem; color:var(--secondary);">Enviado a: ${audLabel} - ${new Date(c.fecha_envio).toLocaleString('es-MX')}</div>
-               <div style="font-size:0.85rem; color:var(--text-color); white-space:pre-wrap; opacity:0.85; max-height:80px; overflow:hidden; text-overflow:ellipsis;">${(c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').trim()}</div>
+               <div style="font-size:0.85rem; color:var(--text-color); white-space:pre-wrap; opacity:0.85; max-height:80px; overflow:hidden; text-overflow:ellipsis;">${(c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').replace(/\[REF_ACT:.*?\]/gi, '').trim()}</div>
                ${window.renderAdjuntosComunicado ? window.renderAdjuntosComunicado(c.archivo_url, 'btn btn-outline btn-xs') : ''}
             </div>
             `;
@@ -35811,7 +35982,8 @@ window.marcarAsistenciaManual = async (alumnoId, estado) => {
                 }).map(c => c.id);
 
                 if (idsABorrar.length > 0) {
-                    await supabaseClient.from('comunicados').delete().in('id', idsABorrar);
+                    if (window._eliminarComunicadosSeguro) await window._eliminarComunicadosSeguro(idsABorrar);
+                    else await supabaseClient.from('comunicados').delete().in('id', idsABorrar);
                 }
 
                 // Enviar notificación inmediata si se marcó Falta o Retardo manualmente (evitando duplicados)
@@ -36095,7 +36267,8 @@ window.justificarFaltaDesdeAula = async (alumnoId) => {
             }).map(c => c.id);
 
             if (idsABorrar.length > 0) {
-                await supabaseClient.from('comunicados').delete().in('id', idsABorrar);
+                if (window._eliminarComunicadosSeguro) await window._eliminarComunicadosSeguro(idsABorrar);
+                else await supabaseClient.from('comunicados').delete().in('id', idsABorrar);
             }
         } catch(eClean) {
             console.error("Error al purgar comunicados:", eClean);
