@@ -451,6 +451,14 @@ CREATE POLICY "Personal y maestros suben adjuntos comunicados" ON storage.object
         (SELECT rol::text FROM public.perfiles WHERE perfiles.id = auth.uid()) IN ('admin', 'maestro', 'directivo', 'apoyo')
     );
 
+CREATE POLICY "Personal y maestros eliminan adjuntos comunicados" ON storage.objects
+    FOR DELETE
+    TO authenticated
+    USING (
+        bucket_id = 'comunicados_adjuntos' AND
+        (SELECT rol::text FROM public.perfiles WHERE perfiles.id = auth.uid()) IN ('admin', 'maestro', 'directivo', 'apoyo')
+    );
+
 -- 12. TABLA ACTIVIDADES DOCENTE
 CREATE TABLE public.actividades_docente (
     id uuid DEFAULT gen_random_uuid() PRIMARY KEY,

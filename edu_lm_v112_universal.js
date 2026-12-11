@@ -35470,14 +35470,15 @@ window.loadComunicadosEnviadosMaestro = async () => {
             .limit(60);
             
         if(error) throw error;
-        if(!data || data.length === 0) {
+        const validData = (data || []).filter(c => !window._esRegistroEliminado || !window._esRegistroEliminado(c));
+        if(validData.length === 0) {
             cont.innerHTML = '<p style="text-align:center; padding:20px; color:var(--text-muted);">No has enviado comunicados recientemente.</p>';
             return;
         }
 
         // Agrupar comunicados idénticos enviados en el mismo minuto (por ejemplo envíos individuales a alumnos de un taller)
         const itemsAgrupados = [];
-        data.forEach(c => {
+        validData.forEach(c => {
             const fechaMin = c.fecha_envio ? c.fecha_envio.substring(0, 16) : '';
             const existente = itemsAgrupados.find(g => g.titulo === c.titulo && g.mensaje === c.mensaje && g.fechaMin === fechaMin);
             if (existente) {
@@ -35527,7 +35528,7 @@ window.loadComunicadosEnviadosMaestro = async () => {
             }
         }
 
-        const allComIds = data.map(c => c.id);
+        const allComIds = validData.map(c => c.id);
         let vistosMap = {};
         if (allComIds.length > 0) {
             try {
@@ -35603,7 +35604,12 @@ window.loadComunicadosEnviadosMaestro = async () => {
             <div style="background:var(--page-bg); border:1px solid var(--border); padding:12px; border-radius:8px; display:flex; flex-direction:column; gap:8px; box-shadow:0 1px 3px rgba(0,0,0,0.03);">
                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap;">
                    <strong style="color:var(--primary); font-size:0.95rem;">${(c.titulo || '').replace(/\s*\[TALLER:.*?\]/gi, '')}</strong>
-                   ${badgeLectura}
+                   <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                       ${badgeLectura}
+                       <button type="button" class="btn btn-outline btn-xs" style="color:var(--danger); border-color:#fca5a5; background:#fff; padding:2px 8px; font-size:0.75rem; font-weight:600;" onclick="window.eliminarComunicadoMaestro('${idsParam}')" title="Eliminar aviso y quitarlo del perfil de los alumnos">
+                           <i class="fa-solid fa-trash-can"></i> Eliminar
+                       </button>
+                   </div>
                </div>
                <div style="font-size:0.8rem; color:var(--secondary);">Enviado a: ${audLabel} - ${new Date(c.fecha_envio).toLocaleString('es-MX')}</div>
                <div style="font-size:0.85rem; color:var(--text-color); white-space:pre-wrap; opacity:0.85; max-height:80px; overflow:hidden; text-overflow:ellipsis;">${(c.mensaje || '').replace(/\[REF_ID:.*?\]/gi, '').replace(/\[REF_REPORTE:.*?\]/gi, '').replace(/\[REF_ACT:.*?\]/gi, '').trim()}</div>
@@ -35614,6 +35620,176 @@ window.loadComunicadosEnviadosMaestro = async () => {
     } catch(e) {
         console.error(e);
         cont.innerHTML = '<p style="color:var(--danger); text-align:center;">Error al cargar historial</p>';
+    }
+};
+
+window._eliminarAdjuntosComunicadoStorage = async (archivoUrls) => {
+    try {
+        const rawList = Array.isArray(archivoUrls) ? archivoUrls : [archivoUrls];
+        const urls = [];
+        rawList.forEach(item => {
+            if (!item || typeof item !== 'string') return;
+            const trimmed = item.trim();
+            if (!trimmed) return;
+            if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+                try {
+                    const parsed = JSON.parse(trimmed);
+                    const arr = Array.isArray(parsed) ? parsed : [parsed];
+                    arr.forEach(el => {
+                        if (typeof el === 'string') urls.push(el);
+                        else if (el && typeof el.url === 'string') urls.push(el.url);
+                    });
+                    return;
+                } catch (_) {}
+            }
+            urls.push(trimmed);
+        });
+
+        const paths = [...new Set(urls.map(u => {
+            const marker = '/comunicados_adjuntos/';
+            const idx = u.indexOf(marker);
+            if (idx === -1) return null;
+            const rel = u.slice(idx + marker.length).split('?')[0].trim();
+            if (!rel) return null;
+            try { return decodeURIComponent(rel); } catch (_) { return rel; }
+        }).filter(Boolean))];
+
+        if (paths.length === 0) return;
+
+        const { error: rmErr } = await supabaseClient.storage.from('comunicados_adjuntos').remove(paths);
+        if (rmErr && window.getSystemSupabaseClient) {
+            const sys = await window.getSystemSupabaseClient();
+            if (sys) {
+                await sys.storage.from('comunicados_adjuntos').remove(paths);
+            }
+        }
+    } catch (e) {
+        console.warn("Aviso al eliminar archivos adjuntos del comunicado en Storage:", e);
+    }
+};
+
+window.eliminarComunicadoMaestro = async (idsStr) => {
+    const idList = [...new Set(String(idsStr || '').split(',').map(s => s.trim()).filter(Boolean))];
+    if (idList.length === 0) return;
+
+    if (!confirm("¿Estás seguro de eliminar este aviso/comunicado?\n\nSe borrará permanentemente de tu historial y también desaparecerá del perfil del alumno o alumnos a los que se envió (incluyendo sus documentos adjuntos).")) {
+        return;
+    }
+
+    try {
+        const uRes = await supabaseClient.auth.getUser();
+        const userId = uRes?.data?.user?.id;
+        if (!userId) return alert("Sesión no válida. Recarga la página e intenta de nuevo.");
+
+        // 1. Intento atómico vía RPC SECURITY DEFINER (elimina lote completo, lecturas y valida permisos)
+        try {
+            const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('eliminar_comunicado_docente', {
+                p_comunicado_ids: idList
+            });
+            if (!rpcErr && rpcData) {
+                if (rpcData.success) {
+                    if (Array.isArray(rpcData.orphan_archivo_urls) && rpcData.orphan_archivo_urls.length > 0) {
+                        await window._eliminarAdjuntosComunicadoStorage(rpcData.orphan_archivo_urls);
+                    }
+                    if (window.registrarMovimientoAuditoria) {
+                        window.registrarMovimientoAuditoria({
+                            accion: 'Eliminación de Aviso Docente',
+                            modulo: 'comunicados',
+                            detalle: `Aviso docente eliminado (${rpcData.deleted_comunicados || idList.length} registro(s) purgados del perfil estudiantil)`,
+                            plantelId: state.plantelId
+                        });
+                    }
+                    if (window.showToast) {
+                        window.showToast("Aviso eliminado correctamente de tu historial y del perfil de los alumnos.", "success");
+                    }
+                    await window.loadComunicadosEnviadosMaestro();
+                    return;
+                }
+                throw new Error(rpcData.error || "No se pudo eliminar el aviso.");
+            }
+            if (rpcErr) {
+                console.warn("RPC eliminar_comunicado_docente no disponible o falló, usando respaldo directo:", rpcErr.message || rpcErr);
+            }
+        } catch (rpcException) {
+            if (rpcException?.message && !String(rpcException.message).toLowerCase().includes('eliminar_comunicado_docente')) {
+                throw rpcException;
+            }
+        }
+
+        // 2. Respaldo directo / canal seguro si la función RPC aún no está aplicada
+        const { data: seedRows, error: seedErr } = await supabaseClient
+            .from('comunicados')
+            .select('id, autor_id, plantel_id, tipo, titulo, mensaje, archivo_url, fecha_envio')
+            .in('id', idList);
+
+        if (seedErr) throw seedErr;
+        if (!seedRows || seedRows.length === 0) {
+            return alert("El aviso ya no existe o fue eliminado previamente.");
+        }
+
+        const noAutorizado = seedRows.some(r => r.autor_id !== userId || (state.plantelId && r.plantel_id && r.plantel_id !== state.plantelId));
+        if (noAutorizado) {
+            return alert("Solo puedes eliminar los avisos que tú mismo hayas enviado en tu plantel.");
+        }
+
+        // Expandir lote completo en caso de envíos masivos a talleres (>60 alumnos)
+        const allIdsSet = new Set(idList);
+        const archivoUrlsSet = new Set(seedRows.map(r => r.archivo_url).filter(Boolean));
+        const refRow = seedRows[0];
+        if (refRow && refRow.fecha_envio) {
+            try {
+                const tMs = new Date(refRow.fecha_envio).getTime();
+                const tStart = new Date(tMs - 5000).toISOString();
+                const tEnd = new Date(tMs + 5000).toISOString();
+                let qBatch = supabaseClient
+                    .from('comunicados')
+                    .select('id, archivo_url')
+                    .eq('autor_id', refRow.autor_id)
+                    .eq('tipo', refRow.tipo || 'AvisoMaestro')
+                    .eq('titulo', refRow.titulo)
+                    .eq('mensaje', refRow.mensaje)
+                    .gte('fecha_envio', tStart)
+                    .lte('fecha_envio', tEnd);
+                if (refRow.plantel_id) qBatch = qBatch.eq('plantel_id', refRow.plantel_id);
+                const { data: batchRows } = await qBatch;
+                (batchRows || []).forEach(br => {
+                    allIdsSet.add(br.id);
+                    if (br.archivo_url) archivoUrlsSet.add(br.archivo_url);
+                });
+            } catch (eBatch) {
+                console.warn("Aviso buscando lote hermano de comunicados:", eBatch);
+            }
+        }
+
+        const allIds = Array.from(allIdsSet);
+        const deletedCount = window._eliminarComunicadosSeguro
+            ? await window._eliminarComunicadosSeguro(allIds)
+            : 0;
+
+        if (deletedCount === 0) {
+            throw new Error("No se pudieron eliminar los registros por permisos RLS. Ejecuta migration_eliminar_comunicado_docente.sql en Supabase.");
+        }
+
+        if (archivoUrlsSet.size > 0) {
+            await window._eliminarAdjuntosComunicadoStorage(Array.from(archivoUrlsSet));
+        }
+
+        if (window.registrarMovimientoAuditoria) {
+            window.registrarMovimientoAuditoria({
+                accion: 'Eliminación de Aviso Docente',
+                modulo: 'comunicados',
+                detalle: `Aviso "${refRow?.titulo || ''}" eliminado (${deletedCount} registro(s) purgados del perfil estudiantil)`,
+                plantelId: state.plantelId
+            });
+        }
+
+        if (window.showToast) {
+            window.showToast("Aviso eliminado correctamente de tu historial y del perfil de los alumnos.", "success");
+        }
+        await window.loadComunicadosEnviadosMaestro();
+    } catch (e) {
+        console.error("Error al eliminar comunicado docente:", e);
+        alert("No se pudo eliminar el aviso: " + (e.message || e));
     }
 };
 
